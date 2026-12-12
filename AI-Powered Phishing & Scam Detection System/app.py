@@ -1,5 +1,6 @@
+
 from flask import (
-    Flask, flash, redirect, render_template,
+    Flask, flash, jsonify, redirect, render_template,
     request, session, url_for
 )
 from werkzeug.security import (
@@ -7,13 +8,13 @@ from werkzeug.security import (
 )
 from functools import wraps
 from config import get_db_connection
+from ml_predictor import predict_url
 
 
 app = Flask(__name__)
 
 # Use an environment variable for this in production.
 app.secret_key = "PhisGuard@AI"
-
 
 
 # --------------------------------------------------
@@ -80,29 +81,68 @@ def history():
 
 
 # --------------------------------------------------
-# Result page
+# Result page (powered by ml/phishing__model.pkl)
 # --------------------------------------------------
 @app.route("/result", methods=["GET", "POST"])
 def result():
     scanned_url = None
     prediction_result = None
+    ml_data = None
 
     if request.method == "POST":
         scanned_url = request.form.get("url", "").strip()
         if scanned_url:
-            lower_url = scanned_url.lower()
-            if any(term in lower_url for term in ["apple-id", ".ru", "phish", "security-check", "free-gift", "verify-account"]):
-                prediction_result = "Phishing Detected - High Risk! The link mimics legitimate services to steal sensitive credentials."
-            elif any(term in lower_url for term in ["login", "verify", "update", "bank", ".info", ".xyz", "secure"]):
-                prediction_result = "Suspicious Link - Exercise Caution. Structural patterns resemble potential scam techniques."
-            else:
-                prediction_result = "Safe Link - No malicious indicators or known phishing signatures detected."
+            try:
+                ml_data = predict_url(scanned_url)
+                prediction_result = ml_data["message"]
+
+                # Save scan history when a user is signed in
+                if session.get("user_id"):
+                    conn = None
+                    cursor = None
+                    try:
+                        conn = get_db_connection()
+                        cursor = conn.cursor()
+                        history_text = (
+                            f"{ml_data['verdict_title']} ({ml_data['phishing_probability']}% risk) - {scanned_url}"
+                        )
+                        cursor.execute(
+                            "INSERT INTO history (user_id, result) VALUES (%s, %s)",
+                            (session["user_id"], history_text)
+                        )
+                        conn.commit()
+                    except Exception:
+                        if conn:
+                            conn.rollback()
+                        app.logger.exception("Unable to log scan result to history")
+                    finally:
+                        if cursor:
+                            cursor.close()
+                        if conn:
+                            conn.close()
+            except Exception:
+                app.logger.exception("ML model prediction failed")
+                flash("Unable to analyze URL with ML model right now.", "error")
 
     return render_template(
         "result.html",
         result=prediction_result,
-        scanned_url=scanned_url
+        scanned_url=scanned_url,
+        ml_data=ml_data
     )
+
+
+# --------------------------------------------------
+# ML Prediction JSON API (ml/phishing__model.pkl)
+# --------------------------------------------------
+@app.route("/api/predict", methods=["POST"])
+def api_predict():
+    payload = request.get_json(silent=True) or request.form
+    scanned_url = (payload.get("url") or "").strip()
+    if not scanned_url:
+        return jsonify({"error": "URL is required."}), 400
+    ml_data = predict_url(scanned_url)
+    return jsonify({"url": scanned_url, **ml_data})
 
 
 # --------------------------------------------------
@@ -726,4 +766,4 @@ def logout():
 # Run application
 # --------------------------------------------------
 if __name__ == "__main__":
-    app.run(debug=True, port=5001)
+    app.run(debug=True)
